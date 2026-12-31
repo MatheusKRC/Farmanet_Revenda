@@ -7,8 +7,10 @@ pelo Farmanet Equipe e mantém o estoque do dia anterior.
 Uso:
   python robo_estoque.py            -> roda tudo (gera, salva e envia)
   python robo_estoque.py --teste    -> gera e salva, mas NÃO envia
+  python robo_estoque.py --vigiar   -> (a cada minuto) atende o botão "Atualizar estoque" do Terminal
   python robo_estoque.py --calibrar -> grava a posição do botão "Salvar relatório"
   python robo_estoque.py --enviar ARQUIVO.HTML -> só envia um arquivo já salvo
+  (acrescente --forcar para aceitar um relatório bem menor que o estoque atual, só quando for de propósito)
 """
 import configparser
 import datetime as dt
@@ -231,7 +233,7 @@ def enviar(arquivo):
     if not url or not chave:
         raise Falha('config.ini sem o endereço ou a chave do Terminal de Revenda')
     with open(arquivo, 'rb') as f:
-        r = requests.post(url.rstrip('/') + '/importar/produtos', files={'file': (os.path.basename(arquivo), f, 'text/html')},
+        r = requests.post(url.rstrip('/') + '/importar/produtos', params={'forcar': '1'} if '--forcar' in sys.argv else None, files={'file': (os.path.basename(arquivo), f, 'text/html')},
                           headers={'X-Chave-Importacao': chave}, timeout=600)
     try:
         dados = r.json()
@@ -286,47 +288,114 @@ def achar_arquivo(nome):
     sys.exit(f'Arquivo não encontrado: {nome}')
 
 
-def main():
-    args = sys.argv[1:]
-    if '--calibrar' in args:
-        return calibrar()
-    if '--conferir' in args:
-        i = args.index('--conferir')
-        arquivo = achar_arquivo(args[i + 1] if len(args) > i + 1 else None)
-        try:
-            print(f'Conferido: {conferir(arquivo)} produtos em {arquivo}. Nada foi enviado.')
-        except Falha as e:
-            print('ERRO:', e)
-        return
-    if '--enviar' in args:
-        arquivo = args[args.index('--enviar') + 1]
-        conferir(arquivo)
-        print(enviar(arquivo))
-        return
+def resposta_revenda(metodo, caminho, **kw):
+    url, chave = cfg('revenda', 'url'), cfg('revenda', 'chave_importacao')
+    return requests.request(metodo, url.rstrip('/') + caminho, headers={'X-Chave-Importacao': chave}, timeout=30, **kw)
 
-    teste = '--teste' in args
+
+class Trava:
+    """Impede duas execuções ao mesmo tempo (a diária e a do botão, por exemplo)."""
+    def __init__(self):
+        self.caminho = os.path.join(PASTA, 'robo.lock')
+        self.ok = False
+
+    def __enter__(self):
+        try:
+            if os.path.exists(self.caminho) and time.time() - os.path.getmtime(self.caminho) > 30 * 60:
+                os.remove(self.caminho)  # sobra de uma execução que travou
+            self.fd = os.open(self.caminho, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            self.ok = True
+        except OSError:
+            self.ok = False
+        return self
+
+    def __exit__(self, *a):
+        if self.ok:
+            os.close(self.fd)
+            try:
+                os.remove(self.caminho)
+            except OSError:
+                pass
+
+
+def atualizar(teste=False, motivo='diário'):
+    """Gera no G2, confere e envia. Devolve None se deu certo, ou o texto do erro."""
     destino = os.path.join(PASTA_RELATORIOS, 'produtos_' + dt.datetime.now().strftime('%Y-%m-%d_%H%M') + '.HTML')
-    log.info('---- início %s ----', '(teste)' if teste else '')
+    log.info('---- início %s (%s) ----', '(teste)' if teste else '', motivo)
     print('Gerando o relatório no G2... não mexa no mouse até terminar.')
     try:
         gerar_relatorio(destino)
         qtd = conferir(destino)
         if teste:
             print(f'Teste ok: {qtd} produtos em {destino}. Nada foi enviado.')
-            return
+            return None
         dados = enviar(destino)
-        if cfg('robo', 'avisar_sucesso', 'nao').lower() in ('sim', 's', '1'):
+        print(f'Enviado: {dados.get("produtos")} produtos.')
+        if motivo == 'diário' and cfg('robo', 'avisar_sucesso', 'nao').lower() in ('sim', 's', '1'):
             avisar(f'Estoque atualizado: {dados.get("produtos")} produtos.', 'Estoque atualizado')
         limpar_antigos()
+        return None
     except Falha as e:
         print('ERRO:', e)
         log.error('falha: %s', e)
-        avisar(f'Não atualizei o estoque hoje: {e}. O estoque de ontem continua no Terminal.')
-        sys.exit(1)
+        avisar(f'Não atualizei o estoque ({motivo}): {e}. O estoque anterior continua no Terminal.')
+        return str(e)
     except Exception as e:
         log.exception('erro inesperado')
         print(f'ERRO inesperado: {type(e).__name__}: {e} (detalhes no robo_estoque.log)')
-        avisar(f'Não atualizei o estoque hoje (erro inesperado: {type(e).__name__}). O estoque de ontem continua no Terminal.')
+        avisar(f'Não atualizei o estoque ({motivo}; erro inesperado: {type(e).__name__}). O estoque anterior continua no Terminal.')
+        return f'erro inesperado ({type(e).__name__})'
+
+
+def vigiar():
+    """Roda a cada minuto pelo Agendador: vê se alguém apertou "Atualizar estoque" no Terminal."""
+    try:
+        r = resposta_revenda('GET', '/importar/pedido-pendente')
+        if r.status_code != 200 or not r.json().get('pedido'):
+            return
+    except Exception as e:
+        log.debug('sem contato com o Terminal: %s', e)
+        return
+    with Trava() as t:
+        if not t.ok:
+            erro = 'o robô já estava atualizando; tente de novo em alguns minutos'
+        else:
+            erro = atualizar(motivo='botão do Terminal')
+    if erro:
+        try:
+            resposta_revenda('POST', '/importar/resultado', json={'ok': False, 'erro': erro})
+        except Exception:
+            pass
+
+
+def main():
+    args = sys.argv[1:]
+    if '--calibrar' in args:
+        return calibrar()
+    if '--vigiar' in args:
+        return vigiar()
+    if '--conferir' in args or '--enviar' in args:
+        op = '--conferir' if '--conferir' in args else '--enviar'
+        i = args.index(op)
+        nome = args[i + 1] if len(args) > i + 1 and not args[i + 1].startswith('--') else None
+        arquivo = achar_arquivo(nome)
+        try:
+            qtd = conferir(arquivo)
+            if op == '--conferir':
+                print(f'Conferido: {qtd} produtos em {arquivo}. Nada foi enviado.')
+            else:
+                dados = enviar(arquivo)
+                print(f'Enviado: {dados.get("produtos")} produtos (antes {dados.get("antes")}).')
+        except Falha as e:
+            print('ERRO:', e)
+        return
+
+    with Trava() as t:
+        if not t.ok:
+            print('O robô já está rodando (pelo botão do Terminal). Espere terminar.')
+            return
+        erro = atualizar(teste='--teste' in args)
+    if erro:
         sys.exit(1)
 
 

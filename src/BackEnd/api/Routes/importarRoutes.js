@@ -9,6 +9,68 @@ const { Products, sequelize } = require('../../Database/models');
 const upload = multer({ limits: { fileSize: 50 * 1024 * 1024 } });
 const importarRoutes = Router();
 
+// ---- botão "Atualizar estoque" da tela inicial ----
+// O site não consegue rodar nada no computador do G2. Então o botão só deixa um pedido aqui,
+// e o robô (que olha a cada minuto) vê o pedido, gera o relatório no G2 e envia.
+const ROBO_OFFLINE_MS = 3 * 60 * 1000;      // robô sem dar sinal há mais que isso = computador desligado
+const PEDIDO_EXPIRA_MS = 15 * 60 * 1000;    // pedido que ninguém pegou nem terminou some depois disso
+const pedido = { estado: 'livre', pedidoEm: null, inicioEm: null, fimEm: null, produtos: null, erro: null, roboVistoEm: null };
+
+function limparVencido() {
+  const ref = pedido.inicioEm || pedido.pedidoEm;
+  if (['pedido', 'rodando'].includes(pedido.estado) && ref && Date.now() - ref > PEDIDO_EXPIRA_MS) {
+    pedido.estado = 'erro';
+    pedido.erro = 'o computador do G2 não respondeu a tempo';
+    pedido.fimEm = Date.now();
+  }
+}
+
+function statusPedido() {
+  limparVencido();
+  const iso = (t) => (t ? new Date(t).toISOString() : null);
+  return {
+    estado: pedido.estado,
+    pedidoEm: iso(pedido.pedidoEm),
+    inicioEm: iso(pedido.inicioEm),
+    fimEm: iso(pedido.fimEm),
+    produtos: pedido.produtos,
+    erro: pedido.erro,
+    roboOnline: !!pedido.roboVistoEm && Date.now() - pedido.roboVistoEm < ROBO_OFFLINE_MS,
+  };
+}
+
+importarRoutes.get('/importar/status', (_req, res) => res.json(statusPedido()));
+
+importarRoutes.post('/importar/pedido', (_req, res) => {
+  limparVencido();
+  if (!['pedido', 'rodando'].includes(pedido.estado)) {
+    Object.assign(pedido, { estado: 'pedido', pedidoEm: Date.now(), inicioEm: null, fimEm: null, produtos: null, erro: null });
+  }
+  res.json(statusPedido());
+});
+
+// O robô pergunta se tem pedido (e assim também avisa que o computador está ligado).
+importarRoutes.get('/importar/pedido-pendente', (req, res) => {
+  if (!chaveValida(req)) return res.status(401).json({ ok: false });
+  limparVencido();
+  pedido.roboVistoEm = Date.now();
+  if (pedido.estado !== 'pedido') return res.json({ pedido: false });
+  pedido.estado = 'rodando';
+  pedido.inicioEm = Date.now();
+  res.json({ pedido: true });
+});
+
+// O robô avisa quando deu erro (o sucesso já é marcado quando o relatório chega em /importar/produtos).
+importarRoutes.post('/importar/resultado', (req, res) => {
+  if (!chaveValida(req)) return res.status(401).json({ ok: false });
+  if (pedido.estado === 'rodando' && req.body && req.body.ok === false) {
+    pedido.estado = 'erro';
+    pedido.erro = String(req.body.erro || 'erro no robô').slice(0, 300);
+    pedido.fimEm = Date.now();
+  }
+  res.json({ ok: true });
+});
+
 const MINIMO_PRODUTOS = Number(process.env.IMPORT_MINIMO || 100);   // relatório com menos que isso é suspeito
 const QUEDA_MAXIMA = Number(process.env.IMPORT_QUEDA_MAXIMA || 0.3); // aceita no máximo 30% a menos que o estoque atual
 
@@ -70,6 +132,9 @@ importarRoutes.post('/importar/produtos', upload.single('file'), async (req, res
     return res.status(500).json({ ok: false, erro: 'Erro ao gravar; o estoque anterior foi mantido' });
   }
 
+  if (pedido.estado === 'rodando' || pedido.estado === 'pedido') {
+    Object.assign(pedido, { estado: 'ok', fimEm: Date.now(), produtos: produtos.length, erro: null });
+  }
   console.log(`importar/produtos: ${produtos.length} produtos (antes ${atual})`);
   return res.json({ ok: true, produtos: produtos.length, antes: atual, em: new Date().toISOString() });
 });

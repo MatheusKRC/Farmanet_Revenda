@@ -1,8 +1,8 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import fachada from "../Assets/fachada.jpeg"
 import logo from "../Assets/Logo_Com_Nome.png"
 import { useNavigate } from "react-router-dom";
-import { postData, deleteData } from "../Service/request";
+import { postData, deleteData, getData } from "../Service/request";
 import '../Style/home.css'
 
 function Home() {
@@ -11,6 +11,42 @@ function Home() {
   const [user_email, setEmail] = useState('');
   const [user_password, setPassword] = useState('');
   const objLogin = {user_email, user_password}
+  const [robo, setRobo] = useState(null)
+  const timer = useRef(null)
+
+  // ---- botão "Atualizar estoque": deixa um pedido para o robô do computador do G2 ----
+  const emAndamento = robo && ['pedido', 'rodando'].includes(robo.estado)
+
+  const lerStatus = async () => {
+    try { setRobo(await getData('importar/status')) } catch (e) { console.log('status do robô', e) }
+  }
+
+  useEffect(() => { lerStatus(); return () => clearInterval(timer.current) }, [])
+
+  useEffect(() => {
+    clearInterval(timer.current)
+    if (emAndamento) timer.current = setInterval(lerStatus, 3000)
+  }, [emAndamento])
+
+  const pedirAtualizacao = async () => {
+    try { setRobo(await postData('importar/pedido', {})) } catch (e) { alert('Não consegui falar com o servidor. Tente de novo.') }
+  }
+
+  const hora = (iso) => iso ? new Date(iso).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }) : ''
+
+  const mensagemRobo = () => {
+    if (!robo) return null
+    if (robo.estado === 'pedido') {
+      return robo.roboOnline
+        ? { tipo: 'info', texto: 'Pedido enviado. Esperando o computador do escritório começar (até 1 minuto)…' }
+        : { tipo: 'aviso', texto: 'Pedido enviado, mas o computador do escritório parece desligado. Ele atualiza assim que ligar (o pedido vale por 15 minutos).' }
+    }
+    if (robo.estado === 'rodando') return { tipo: 'info', texto: 'Atualizando: gerando o relatório no G2. Isso leva alguns minutos…' }
+    if (robo.estado === 'ok') return { tipo: 'ok', texto: `Estoque atualizado às ${hora(robo.fimEm)} (${robo.produtos} produtos).` }
+    if (robo.estado === 'erro') return { tipo: 'erro', texto: `Não deu para atualizar: ${robo.erro}. O estoque anterior continua.` }
+    return null
+  }
+  const msg = mensagemRobo()
 
   const disabledLoginBttn = () => {
     const minPassword = 6;
@@ -127,6 +163,16 @@ function Home() {
           onChange={(e) => handleUpload(e.target.files[0])}
 
           ></input>
+
+          <button
+            className="Bttn-LoginRegister bttn-atualizar-estoque"
+            type="button"
+            disabled={ emAndamento }
+            onClick={ pedirAtualizacao }
+          >
+            { emAndamento ? 'Atualizando estoque…' : '🔄 Atualizar estoque' }
+          </button>
+          { msg && <p className={ `robo-status robo-${msg.tipo}` }>{ msg.texto }</p> }
 
           { login
        && <p data-testid="common_login__element-invalid-email">Usuário Inexistente! </p>}

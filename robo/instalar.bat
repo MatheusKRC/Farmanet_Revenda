@@ -7,6 +7,6 @@ py -m pip install -r requirements.txt || (echo Falhou ao instalar as bibliotecas
 if not exist config.ini (copy config.exemplo.ini config.ini >nul & echo Criei o config.ini: preencha as chaves e rode de novo. & notepad config.ini & pause & exit /b 0)
 set HORA=07:30
 set /p HORA=Horario diario (HH:MM) [07:30]: 
-schtasks /Create /F /SC DAILY /ST %HORA% /TN "Farmanet - Robo do estoque" /TR "\"%~dp0rodar.bat\"" /IT
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0instalar_tarefas.ps1" -Hora %HORA% || (echo Falhou ao criar as tarefas. & pause & exit /b 1)
 echo Pronto. Para testar agora sem enviar: py robo_estoque.py --teste
 pause
