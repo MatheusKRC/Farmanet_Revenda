@@ -18,7 +18,6 @@ const options = {
   username: process.env.DB_USER || 'root',
   password: process.env.DB_PASSWORD || 'Kyracraft12!',
   dialect: 'mysql',
-  use_env_variable: "DATABASE_URL",
   dialectOptions: {
     timezone: 'Z',
     ssl: {

@@ -7,6 +7,7 @@ const cors = require('cors');
 const saidasRoutes = require("./api/Routes/saidasRoutes");
 const estoqueRoutes = require("./api/Routes/estoqueRoutes");
 const uploadRoutes = require("./api/Routes/uploadRoutes");
+const importarRoutes = require("./api/Routes/importarRoutes");
 
 const app = express();
 
@@ -25,6 +26,7 @@ app.use(collectorRoutes)
 app.use(saidasRoutes)
 app.use(estoqueRoutes)
 app.use(uploadRoutes)
+app.use(importarRoutes)
 app.use(express.static('public'));
 
 app.get('/coffee', (_req, res) => res.status(418).end());
