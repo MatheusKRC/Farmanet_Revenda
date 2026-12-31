@@ -14,6 +14,8 @@ import configparser
 import datetime as dt
 import glob
 import logging
+import warnings
+warnings.filterwarnings('ignore', message='.*32-bit.*')
 import os
 import re
 import sys
@@ -107,6 +109,23 @@ def clicar_salvar_relatorio(prev):
     prev.click_input(coords=(x, y))
 
 
+def confirmar_salvar(salvar, nome):
+    """Confirma a janela 'Salvar relatório como...'. Tenta o botão Salvar/Save (o texto muda conforme o Windows);
+    se não achar, aperta Enter no campo do nome."""
+    try:
+        for b in salvar.descendants(class_name='Button'):
+            texto = (b.window_text() or '').replace('&', '').strip().lower()
+            if texto in ('salvar', 'save'):
+                b.click_input()
+                log.info('cliquei em Salvar')
+                return
+    except Exception as e:
+        log.warning('não consegui procurar o botão Salvar: %s', e)
+    log.info('botão Salvar não encontrado; usando Enter no nome do arquivo')
+    nome.set_focus()
+    nome.type_keys('{ENTER}')
+
+
 def gerar_relatorio(destino):
     from pywinauto import Application
     try:
@@ -131,20 +150,57 @@ def gerar_relatorio(destino):
     salvar = esperar_janela(app, r'Salvar relat.*', 20)
     nome = salvar.child_window(class_name='Edit', found_index=0)
     nome.set_edit_text(destino)
-    salvar.child_window(title_re=r'&?Salvar', class_name='Button').click()
+    time.sleep(0.5)
+    confirmar_salvar(salvar, nome)
 
-    # espera o arquivo terminar de ser gravado
-    tamanho, parado = -1, 0
-    for _ in range(300):
+    # espera o arquivo terminar de ser gravado. O G2 às vezes muda o nome (ex.: .html minúsculo,
+    # extensão repetida ou outro nome), então olhamos qualquer arquivo novo na pasta.
+    pasta = os.path.dirname(destino)
+    antes = {f: os.path.getmtime(os.path.join(pasta, f)) for f in os.listdir(pasta)}
+
+    def novos():
+        r = []
+        for f in os.listdir(pasta):
+            c = os.path.join(pasta, f)
+            if os.path.isfile(c) and (f not in antes or os.path.getmtime(c) > antes[f]):
+                r.append(c)
+        return r
+
+    def tam(c):
+        # o Windows às vezes informa 0 enquanto o G2 ainda segura o arquivo; aí medimos lendo
+        try:
+            t = os.path.getsize(c)
+            if t == 0:
+                with open(c, 'rb') as f:
+                    t = len(f.read())
+            return t
+        except OSError:
+            return 0
+
+    tamanho, parado, achado = -1, 0, None
+    for i in range(int(cfg('g2', 'espera_salvar', '600'))):
         time.sleep(1)
-        if os.path.exists(destino):
-            atual = os.path.getsize(destino)
-            parado = parado + 1 if atual == tamanho and atual > 0 else 0
-            tamanho = atual
-            if parado >= 3:
-                break
+        candidatos = [destino] if os.path.exists(destino) else novos()
+        if i % 30 == 29:
+            log.info('esperando o arquivo: %s', [(os.path.basename(c), tam(c)) for c in candidatos] or 'nenhum ainda')
+        if not candidatos:
+            continue
+        achado = max(candidatos, key=tam)
+        atual = sum(tam(c) for c in candidatos)
+        parado = parado + 1 if atual == tamanho and atual > 0 else 0
+        tamanho = atual
+        if parado >= 5:
+            break
     else:
+        log.error('arquivos na pasta relatorios: %s', os.listdir(pasta))
         raise Falha('o G2 não terminou de salvar o HTML')
+
+    if len(candidatos) > 1:
+        log.warning('o G2 criou %d arquivos: %s', len(candidatos), [os.path.basename(c) for c in candidatos])
+    if achado != destino:
+        log.info('o G2 salvou com outro nome: %s', os.path.basename(achado))
+        os.replace(achado, destino)
+    tamanho = tam(destino)
 
     try:
         prev.close()
@@ -217,10 +273,31 @@ def calibrar():
     print(f'Gravado: salvar_x={cx}, salvar_y={cy}')
 
 
+def achar_arquivo(nome):
+    """Sem nome: o HTML mais recente da pasta relatorios. Com nome: procura também dentro da pasta do robô."""
+    if not nome:
+        htmls = [os.path.join(PASTA_RELATORIOS, f) for f in os.listdir(PASTA_RELATORIOS) if f.lower().endswith('.html')]
+        if not htmls:
+            sys.exit('Nenhum HTML na pasta relatorios.')
+        return max(htmls, key=os.path.getmtime)
+    for c in (nome, os.path.join(PASTA, nome), os.path.join(PASTA_RELATORIOS, os.path.basename(nome))):
+        if os.path.exists(c):
+            return c
+    sys.exit(f'Arquivo não encontrado: {nome}')
+
+
 def main():
     args = sys.argv[1:]
     if '--calibrar' in args:
         return calibrar()
+    if '--conferir' in args:
+        i = args.index('--conferir')
+        arquivo = achar_arquivo(args[i + 1] if len(args) > i + 1 else None)
+        try:
+            print(f'Conferido: {conferir(arquivo)} produtos em {arquivo}. Nada foi enviado.')
+        except Falha as e:
+            print('ERRO:', e)
+        return
     if '--enviar' in args:
         arquivo = args[args.index('--enviar') + 1]
         conferir(arquivo)
@@ -230,6 +307,7 @@ def main():
     teste = '--teste' in args
     destino = os.path.join(PASTA_RELATORIOS, 'produtos_' + dt.datetime.now().strftime('%Y-%m-%d_%H%M') + '.HTML')
     log.info('---- início %s ----', '(teste)' if teste else '')
+    print('Gerando o relatório no G2... não mexa no mouse até terminar.')
     try:
         gerar_relatorio(destino)
         qtd = conferir(destino)
@@ -241,10 +319,13 @@ def main():
             avisar(f'Estoque atualizado: {dados.get("produtos")} produtos.', 'Estoque atualizado')
         limpar_antigos()
     except Falha as e:
+        print('ERRO:', e)
+        log.error('falha: %s', e)
         avisar(f'Não atualizei o estoque hoje: {e}. O estoque de ontem continua no Terminal.')
         sys.exit(1)
     except Exception as e:
         log.exception('erro inesperado')
+        print(f'ERRO inesperado: {type(e).__name__}: {e} (detalhes no robo_estoque.log)')
         avisar(f'Não atualizei o estoque hoje (erro inesperado: {type(e).__name__}). O estoque de ontem continua no Terminal.')
         sys.exit(1)
 
